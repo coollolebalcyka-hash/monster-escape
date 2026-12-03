@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Побег от Монстра 2.0</title>
+<script src="https://jsdelivr.net"></script>
+<style>
+  body { margin: 0; background: #0d0f14; color: #fff; font-family: 'Segoe UI', sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; user-select: none; }
+  #menu, #lobby { background: #181b24; padding: 28px; border-radius: 14px; text-align: center; width: 330px; box-shadow: 0 15px 35px rgba(0,0,0,0.7); border: 1px solid #2a2f3d; }
+  h1 { margin-top: 0; font-size: 24px; color: #ff4757; letter-spacing: 1px; text-shadow: 0 0 10px rgba(255,71,87,0.4); }
+  button { width: 100%; padding: 12px; margin: 6px 0; border: none; border-radius: 8px; font-size: 15px; font-weight: bold; cursor: pointer; background: #2ed573; color: #0d0f14; transition: 0.15s; }
+  button:hover { filter: brightness(1.1); transform: translateY(-1px); }
+  button.sec { background: #3742fa; color: #fff; }
+  button.kick { width: auto; padding: 4px 10px; margin: 0; background: #ff4757; color: #fff; font-size: 12px; }
+  input { width: 100%; padding: 11px; margin: 6px 0; box-sizing: border-box; border-radius: 8px; border: 1px solid #333; background: #0d0f14; color: #fff; font-size: 15px; text-align: center; }
+  .code { background: #0d0f14; padding: 10px; border-radius: 8px; font-family: monospace; font-size: 26px; color: #ffa502; margin: 10px 0; cursor: pointer; letter-spacing: 4px; border: 1px dashed #ffa502; }
+  .row { display: flex; justify-content: space-between; align-items: center; background: #232734; padding: 8px 12px; border-radius: 6px; margin: 5px 0; }
+  canvas { background: #161922; border: 3px solid #2a2f3d; border-radius: 10px; display: none; box-shadow: 0 0 40px rgba(0,0,0,0.8); }
+  #hud { display: none; width: 800px; justify-content: space-between; margin-bottom: 8px; font-size: 16px; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<div id="menu">
+  <h1>ПОБЕГ ОТ МОНСТРА 2.0</h1>
+  <input type="text" id="nick" placeholder="Ваш ник" value="Выживший">
+  <button onclick="startSingle()">Одиночная игра</button>
+  <button class="sec" onclick="createHost()">Создать сервер (Хост)</button>
+  <hr style="border-color:#2a2f3d; margin: 14px 0;">
+  <input type="text" id="joinCode" placeholder="Код комнаты (4 цифры)">
+  <button class="sec" onclick="joinServer()">Войти по коду</button>
+</div>
+
+<div id="lobby" style="display:none;">
+  <h1>ЛОББИ СЕРВЕРА</h1>
+  <div style="font-size:13px; color:#aaa;">Нажмите на код, чтобы скопировать:</div>
+  <div class="code" id="roomCode" onclick="copyCode()">...</div>
+  <div id="pList"></div>
+  <button id="startBtn" style="display:none; margin-top:14px;" onclick="hostStart()">НАЧАТЬ ИГРУ</button>
+</div>
+
+<div id="hud">
+  <span id="dashInfo">WASD — бег | ПРОБЕЛ — рывок</span>
+  <span id="timer">Время: 0.0 с</span>
+</div>
+<canvas id="cv" width="800" height="550"></canvas>
+
+<script>
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const actx = new (window.AudioContext || window.webkitAudioContext)();
+function playTone(freq, type, dur) {
+  try {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.08, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
+    o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + dur);
+  } catch(e) {}
+}
+
+const WALLS = [
+  {x: 160, y: 120, w: 30, h: 140}, {x: 610, y: 120, w: 30, h: 140},
+  {x: 160, y: 310, w: 30, h: 130}, {x: 610, y: 310, w: 30, h: 130},
+  {x: 330, y: 180, w: 140, h: 25}, {x: 330, y: 345, w: 140, h: 25}
+];
+
+let mode = 'MENU', peer = null, hostConn = null, conns = {}, myId = 'local';
+let world = { started: false, time: 0, monster: { x: 60, y: 60, speed: 145 }, boost: { x: 400, y: 275 }, players: {}, particles: [] };
+const keys = {};
+window.onkeydown = e => keys[e.code] = true;
+window.onkeyup = e => keys[e.code] = false;
+
+const PREFIX = 'monster-v2-2026-';
+const getNick = () => document.getElementById('nick').value.trim() || 'Игрок';
+function copyCode() { navigator.clipboard.writeText(document.getElementById('roomCode').innerText); alert('Код скопирован!'); }
+function showGame() {
+  document.getElementById('menu').style.display = 'none';
+  document.getElementById('lobby').style.display = 'none';
+  document.getElementById('hud').style.display = 'flex';
+  cv.style.display = 'block';
+}
+function spawnParticles(x, y, col) {
+  for (let i = 0; i < 10; i++) world.particles.push({ x, y, vx: (Math.random()-0.5)*180, vy: (Math.random()-0.5)*180, life: 0.4, col });
+}
+function resolveWall(obj, r) {
+  WALLS.forEach(w => {
+    const cx = Math.max(w.x, Math.min(obj.x, w.x + w.w)), cy = Math.max(w.y, Math.min(obj.y, w.y + w.h));
+    const dx = obj.x - cx, dy = obj.y - cy, d = Math.hypot(dx, dy);
+    if (d < r && d > 0) { obj.x += (dx / d) * (r - d); obj.y += (dy / d) * (r - d); }
+  });
+}
+function startSingle() {
+  mode = 'SINGLE'; myId = 'solo';
+  world = { started: true, time: 0, monster: { x: 60, y: 60, speed: 150 }, boost: { x: 400, y: 275 }, particles: [],
+    players: { solo: { id: 'solo', name: getNick(), x: 400, y: 275, speed: 215, boost: 0, dashCd: 0, alive: true, host: true } } };
+  showGame();
+}
+
+function createHost() {
+  mode = 'HOST';
+  const shortCode = String(Math.floor(1000 + Math.random() * 9000));
+  document.getElementById('menu').style.display = 'none';
+  document.getElementById('lobby').style.display = 'block';
+  document.getElementById('startBtn').style.display = 'block';
+
+  peer = new Peer(PREFIX + shortCode);
+  peer.on('open', id => {
+    myId = id; document.getElementById('roomCode').innerText = shortCode;
+    world.players[myId] = { id: myId, name: getNick(), x: 400, y: 275, speed: 215, boost: 0, dashCd: 0, alive: true, host: true };
+    renderLobby();
+  });
+  peer.on('error', err => { alert('Ошибка сети: ' + err.type); location.reload(); });
+  peer.on('connection', c => {
+    c.on('data', d => {
+      if (d.type === 'JOIN') {
+        if (world.started) return c.send({ type: 'KICK', msg: 'Матч уже идет!' });
+        conns[c.peer] = c;
+        world.players[c.peer] = { id: c.peer, name: d.name, x: 360 + Math.random()*80, y: 250 + Math.random()*50, speed: 215, boost: 0, dashCd: 0, alive: true, host: false };
+        renderLobby(); broadcast();
+      } else if (d.type === 'IN' && world.players[c.peer]) world.players[c.peer].keys = d.keys;
+    });
+    c.on('close', () => { delete conns[c.peer]; delete world.players[c.peer]; renderLobby(); broadcast(); });
+  });
+}
+
+function kick(id) {
+  if (mode !== 'HOST' || !conns[id]) return;
+  conns[id].send({ type: 'KICK', msg: 'Создатель сервера кикнул вас!' });
+  setTimeout(() => { if (conns[id]) conns[id].close(); delete conns[id]; delete world.players[id]; renderLobby(); broadcast(); }, 100);
+}
+
+function hostStart() {
+  world.started = true; world.time = 0; world.monster = { x: 50, y: 50, speed: 155 }; world.particles = [];
+  showGame(); broadcast();
+}
+
+function joinServer() {
+  const shortCode = document.getElementById('joinCode').value.trim();
+  if (!shortCode) return alert('Введите 4 цифры кода!');
+  mode = 'CLIENT';
+  document.getElementById('menu').style.display = 'none';
+  document.getElementById('lobby').style.display = 'block';
+  document.getElementById('roomCode').innerText = shortCode;
+
+  peer = new Peer();
+  peer.on('open', id => {
+    myId = id; hostConn = peer.connect(PREFIX + shortCode);
+    hostConn.on('open', () => hostConn.send({ type: 'JOIN', name: getNick() }));
+    hostConn.on('data', d => {
+      if (d.type === 'KICK') { alert(d.msg); location.reload(); }
+      else if (d.type === 'ST') {
+        const was = world.started; world = d.world;
+        if (!world.started) renderLobby(); else if (!was && world.started) showGame();
+      }
+    });
+    hostConn.on('close', () => { alert('Сервер закрыт.'); location.reload(); });
+  });
+  peer.on('error', err => { alert('Комната не найдена (' + err.type + ')'); location.reload(); });
+}
+
+function renderLobby() {
+  const list = document.getElementById('pList'); list.innerHTML = '';
+  Object.values(world.players).forEach(p => {
+    list.innerHTML += `<div class="row"><span>${p.name} ${p.host ? '👑' : ''}</span>${mode === 'HOST' && !p.host ? `<button class="kick" onclick="kick('${p.id}')">Кик</button>` : ''}</div>`;
+  });
+}
+const broadcast = () => Object.values(conns).forEach(c => c.send({ type: 'ST', world }));
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  if (mode === 'CLIENT' && hostConn && hostConn.open && world.started) hostConn.send({ type: 'IN', keys });
+
+  if ((mode === 'SINGLE' || mode === 'HOST') && world.started) {
+    world.time += dt;
+    if (world.players[myId]) world.players[myId].keys = keys;
+    let near = null, minD = Infinity, alive = 0;
+
+    world.particles.forEach(pt => { pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.life -= dt; });
+    world.particles = world.particles.filter(pt => pt.life > 0);
+
+    Object.values(world.players).forEach(p => {
+      if (!p.alive) return; alive++;
+      if (p.boost > 0) p.boost -= dt;
+      if (p.dashCd > 0) p.dashCd -= dt;
+
+      const k = p.keys || {};
+      let dx = (k['KeyD'] || k['ArrowRight'] ? 1 : 0) - (k['KeyA'] || k['ArrowLeft'] ? 1 : 0);
+      let dy = (k['KeyS'] || k['ArrowDown'] ? 1 : 0) - (k['KeyW'] || k['ArrowUp'] ? 1 : 0);
+
+      if (k['Space'] && p.dashCd <= 0 && (dx || dy)) {
+        p.dashCd = 3.0; p.boost = Math.max(p.boost, 0.35);
+        spawnParticles(p.x, p.y, '#00d2d3');
+        if (p.id === myId) playTone(520, 'sine', 0.15);
+      }
+
+      if (dx || dy) {
+        const l = Math.hypot(dx, dy), s = p.speed * (p.boost > 0 ? 1.85 : 1);
+        p.x = Math.max(16, Math.min(784, p.x + (dx / l) * s * dt));
+        p.y = Math.max(16, Math.min(534, p.y + (dy / l) * s * dt));
+        resolveWall(p, 15);
+      }
+      if (Math.hypot(p.x - world.boost.x, p.y - world.boost.y) < 26) {
+        p.boost = 3.5; spawnParticles(world.boost.x, world.boost.y, '#ffa502');
+        if (p.id === myId) playTone(780, 'triangle', 0.2);
+        world.boost = { x: 60 + Math.random()*680, y: 60 + Math.random()*430 };
+        resolveWall(world.boost, 20);
+      }
+      const d = Math.hypot(p.x - world.monster.x, p.y - world.monster.y);
+      if (d < minD) { minD = d; near = p; }
+    });
+
+    if (near) {
+      const dx = near.x - world.monster.x, dy = near.y - world.monster.y, l = Math.hypot(dx, dy);
+      world.monster.speed += dt * 1.4;
+      if (l > 1) {
+        world.monster.x += (dx / l) * world.monster.speed * dt;
+        world.monster.y += (dy / l) * world.monster.speed * dt;
+        resolveWall(world.monster, 18);
+      }
+      if (l < 26) {
+        near.alive = false; spawnParticles(near.x, near.y, '#ff4757');
+        if (near.id === myId) playTone(120, 'sawtooth', 0.5);
+      }
+    }
+    if (mode === 'HOST') broadcast();
+    if (alive === 0) {
+      world.started = false; if (mode === 'HOST') broadcast();
+      alert('Все пойманы! Рекорд выживания: ' + world.time.toFixed(1) + ' сек.'); location.reload();
+    }
+  }
+
+  if (world.started) {
+    ctx.fillStyle = '#12151c'; ctx.fillRect(0, 0, 800, 550);
+    ctx.strokeStyle = '#1b1f2a'; ctx.lineWidth = 1;
+    for (let x = 0; x < 800; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 550); ctx.stroke(); }
+    for (let y = 0; y < 550; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(800, y); ctx.stroke(); }
+
+    ctx.fillStyle = '#2f3542'; ctx.strokeStyle = '#57606f'; ctx.lineWidth = 2;
+    WALLS.forEach(w => { ctx.fillRect(w.x, w.y, w.w, w.h); ctx.strokeRect(w.x, w.y, w.w, w.h); });
+
+    ctx.fillStyle = '#ffa502'; ctx.shadowColor = '#ffa502'; ctx.shadowBlur = 15;
+    ctx.beginPath(); ctx.arc(world.boost.x, world.boost.y, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+
+    (world.particles || []).forEach(pt => { ctx.fillStyle = pt.col; ctx.fillRect(pt.x, pt.y, 4, 4); });
+
+    Object.values(world.players).forEach(p => {
+      if (!p.alive) return;
+      ctx.fillStyle = p.boost > 0 ? '#00d2d3' : '#2ed573';
+      ctx.beginPath(); ctx.arc(p.x, p.y, 15, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(p.name, p.x, p.y - 22);
+    });
+
+    ctx.fillStyle = '#ff4757'; ctx.shadowColor = '#ff4757'; ctx.shadowBlur = 20;
+    ctx.fillRect(world.monster.x - 18, world.monster.y - 18, 36, 36);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#fff'; ctx.fillRect(world.monster.x - 10, world.monster.y - 6, 6, 6); ctx.fillRect(world.monster.x + 4, world.monster.y - 6, 6, 6);
+
+    const me = world.players[myId];
+    if (me && me.alive) {
+      const grad = ctx.createRadialGradient(me.x, me.y, 90, me.x, me.y, 260);
+      grad.addColorStop(0, 'rgba(0,0,0,0)'); grad.addColorStop(1, 'rgba(5,7,10,0.92)');
+      ctx.fillStyle = grad; ctx.fillRect(0, 0, 800, 550);
+      document.getElementById('dashInfo').innerText = me.dashCd > 0 ? `Рывок: ${me.dashCd.toFixed(1)}с` : 'ПРОБЕЛ — Рывок готов!';
+    } else {
+      document.getElementById('dashInfo').innerText = 'ВЫ ПОЙМАНЫ (Режим наблюдателя)';
+    }
+    document.getElementById('timer').innerText = 'Время: ' + world.time.toFixed(1) + ' с';
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
